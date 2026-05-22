@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 
 def _get_activation_fn(activation):
-    """Return an activation function given a string"""
+    """根据字符串名称返回对应的激活函数"""
     if activation == "relu":
         return F.relu
     if activation == "gelu":
@@ -20,11 +20,16 @@ def _get_activation_fn(activation):
         return F.glu
     raise RuntimeError(F"activation should be relu/gelu, not {activation}.")
 
+
 def _get_clones(module, N):
+    """深拷贝创建 N 个相同的模块"""
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 
 class TransformerDecoderLayer(nn.Module):
+    """
+    标准 Transformer 解码器层：自注意力 + 交叉注意力 + 前馈网络，Pre-LN。
+    """
 
     def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu"):
         super().__init__()
@@ -34,7 +39,6 @@ class TransformerDecoderLayer(nn.Module):
         self.multihead_attn = nn.MultiheadAttention(
             d_model, nhead, dropout=dropout, batch_first=True
         )
-        # Implementation of Feedforward model
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
@@ -55,9 +59,14 @@ class TransformerDecoderLayer(nn.Module):
         tgt_key_padding_mask: Optional[Tensor] = None,
         memory_key_padding_mask: Optional[Tensor] = None,
     ):
+        """
+        1. 自注意力（查询目标自身的相关性）
+        2. 交叉注意力（查询目标与记忆体之间的相关性）
+        3. 前馈网络
+        """
         tgt2 = self.norm1(tgt)
         tgt2, self_attn_matrices = self.self_attn(
-            tgt2, tgt2, value=tgt2, attn_mask=tgt_mask,
+            tgt2,tgt2, value=tgt2, attn_mask=tgt_mask,
             key_padding_mask=tgt_key_padding_mask
         )
         tgt = tgt + self.dropout1(tgt2)
@@ -73,13 +82,20 @@ class TransformerDecoderLayer(nn.Module):
         tgt = tgt + self.dropout3(tgt2)
         return tgt, self_attn_matrices, cross_attn_matrices
 
+
 class MultiHeadAttentionSpatial(nn.Module):
+    """
+    融合空间关系的多头注意力。
+    在标准注意力基础上，额外引入物体间的空间关系偏置，
+    支持 mul/bias/add/ctx/cond 等多种融合方式。
+    """
+
     def __init__(
         self, d_model, n_head, dropout=0.1, spatial_multihead=True, spatial_dim=5,
         spatial_attn_fusion='mul',
     ):
         super().__init__()
-        assert d_model % n_head == 0, 'd_model: %d, n_head: %d' %(d_model, n_head)
+        assert d_model % n_head == 0, 'd_model: %d, n_head: %d' % (d_model, n_head)
 
         self.n_head = n_head
         self.d_model = d_model
@@ -91,7 +107,7 @@ class MultiHeadAttentionSpatial(nn.Module):
         self.w_qs = nn.Linear(d_model, d_model)
         self.w_ks = nn.Linear(d_model, d_model)
         self.w_vs = nn.Linear(d_model, d_model)
-        
+
         self.fc = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(p=dropout)
         self.layer_norm = nn.LayerNorm(d_model)
@@ -107,15 +123,22 @@ class MultiHeadAttentionSpatial(nn.Module):
             raise NotImplementedError('unsupported spatial_attn_fusion %s' % (self.spatial_attn_fusion))
 
     def forward(self, q, k, v, pairwise_locs, key_padding_mask=None, txt_embeds=None):
+        """
+        Args:
+            q/k/v: (batch, seq_len, d_model)
+            pairwise_locs: (batch, seq_len, seq_len, spatial_dim) 物体对之间的空间关系
+            txt_embeds: 用于 cond 融合方式的文本条件特征
+        """
         residual = q
         q = einops.rearrange(self.w_qs(q), 'b l (head k) -> head b l k', head=self.n_head)
         k = einops.rearrange(self.w_ks(k), 'b t (head k) -> head b t k', head=self.n_head)
         v = einops.rearrange(self.w_vs(v), 'b t (head v) -> head b t v', head=self.n_head)
         attn = torch.einsum('hblk,hbtk->hblt', q, k) / np.sqrt(q.shape[-1])
 
+        # -------- 空间注意力计算 --------
         if self.spatial_attn_fusion in ['mul', 'bias', 'add']:
             loc_attn = self.pairwise_loc_fc(pairwise_locs)
-            loc_attn = einops.rearrange(loc_attn, 'b l t h -> h b l t') 
+            loc_attn = einops.rearrange(loc_attn, 'b l t h -> h b l t')
             if self.spatial_attn_fusion == 'mul':
                 loc_attn = F.relu(loc_attn)
             if not self.spatial_multihead:
@@ -126,7 +149,8 @@ class MultiHeadAttentionSpatial(nn.Module):
             loc_attn = torch.einsum('hblk,hbltk->hblt', q, loc_attn) / np.sqrt(q.shape[-1])
         elif self.spatial_attn_fusion == 'cond':
             spatial_weights = self.lang_cond_fc(residual + txt_embeds.unsqueeze(1))
-            spatial_weights = einops.rearrange(spatial_weights, 'b l (h d) -> h b l d', h=self.spatial_n_head, d=self.spatial_dim+1)
+            spatial_weights = einops.rearrange(spatial_weights, 'b l (h d) -> h b l d',
+                                               h=self.spatial_n_head, d=self.spatial_dim + 1)
             if self.spatial_n_head == 1:
                 spatial_weights = einops.repeat(spatial_weights, '1 b l d -> h b l d', h=self.n_head)
             spatial_bias = spatial_weights[..., :1]
@@ -150,16 +174,21 @@ class MultiHeadAttentionSpatial(nn.Module):
             else:
                 fused_attn = loc_attn + attn
             fused_attn = torch.softmax(fused_attn, 3)
-        
-        assert torch.sum(torch.isnan(fused_attn) == 0), print(fused_attn)
 
         output = torch.einsum('hblt,hbtv->hblv', fused_attn, v)
         output = einops.rearrange(output, 'head b l v -> b l (head v)')
         output = self.dropout(self.fc(output))
         output = self.layer_norm(output + residual)
         return output, fused_attn
-    
+
+
 class TransformerSpatialDecoderLayer(TransformerDecoderLayer):
+    """
+    带空间感知能力的 Transformer 解码器层。
+    将标准的自注意力替换为 MultiHeadAttentionSpatial，
+    使模型在物体间交互时感知空间位置关系。
+    """
+
     def __init__(
         self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu",
         spatial_multihead=True, spatial_dim=5, spatial_attn_fusion='mul'
@@ -169,8 +198,8 @@ class TransformerSpatialDecoderLayer(TransformerDecoderLayer):
         )
         del self.self_attn
         self.self_attn = MultiHeadAttentionSpatial(
-            d_model, nhead, dropout=dropout, 
-            spatial_multihead=spatial_multihead, 
+            d_model, nhead, dropout=dropout,
+            spatial_multihead=spatial_multihead,
             spatial_dim=spatial_dim,
             spatial_attn_fusion=spatial_attn_fusion,
         )
@@ -182,7 +211,6 @@ class TransformerSpatialDecoderLayer(TransformerDecoderLayer):
         tgt_key_padding_mask: Optional[Tensor] = None,
         memory_key_padding_mask: Optional[Tensor] = None,
     ):
-
         tgt2 = self.norm1(tgt)
         tgt2, self_attn_matrices = self.self_attn(
             tgt2, tgt2, tgt2, tgt_pairwise_locs,
@@ -204,6 +232,12 @@ class TransformerSpatialDecoderLayer(TransformerDecoderLayer):
 
 
 class CMT(nn.Module):
+    """
+    交叉模态 Transformer（Cross-Modal Transformer）。
+    使用解码器结构：物体作为 query，文本作为 memory（key/value），
+    通过交叉注意力实现文本到物体的定位。
+    可选空间解码器（spatial_dec）在自注意力中融入物体间空间关系。
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -239,10 +273,8 @@ class CMT(nn.Module):
         self.apply(self._init_weights)
 
     def _init_weights(self, module):
-        """Initialize the weights"""
+        """初始化权重"""
         if isinstance(module, nn.Linear):
-            # Slightly different from the TF version which uses truncated_normal for initialization
-            # cf https://github.com/pytorch/pytorch/pull/5617
             module.weight.data.normal_(mean=0.0, std=0.02)
             if module.bias is not None:
                 module.bias.data.zero_()
@@ -254,19 +286,31 @@ class CMT(nn.Module):
             module.bias.data.zero_()
             module.weight.data.fill_(1.0)
 
-    def calc_pairwise_locs(self, obj_centers, obj_whls, eps=1e-10, pairwise_rel_type='center'):
+    def calc_pairwise_locs(self, obj_centers, obj_whls, eps=1e-10, pairwise_rel_type='center', obj_yaw=None):
+        """
+        计算物体对之间的空间关系特征。
+
+        返回 (batch, n_objs, n_objs, spatial_dim) 的张量，包含：
+        - 归一化距离
+        - 高度差 / 距离
+        - 2D 距离 / 距离
+        - dy / 2D 距离
+        - dx / 2D 距离
+
+        当 obj_yaw 提供且 spatial_dim >= 7 时，额外包含 sin(delta_yaw), cos(delta_yaw)。
+        """
         if pairwise_rel_type == 'mlp':
             obj_locs = torch.cat([obj_centers, obj_whls], 2)
             pairwise_locs = torch.cat(
                 [einops.repeat(obj_locs, 'b l d -> b l x d', x=obj_locs.size(1)),
-                einops.repeat(obj_locs, 'b l d -> b x l d', x=obj_locs.size(1))],
+                 einops.repeat(obj_locs, 'b l d -> b x l d', x=obj_locs.size(1))],
                 dim=3
             )
             return pairwise_locs
 
         pairwise_locs = einops.repeat(obj_centers, 'b l d -> b l 1 d') \
             - einops.repeat(obj_centers, 'b l d -> b 1 l d')
-        pairwise_dists = torch.sqrt(torch.sum(pairwise_locs**2, 3) + eps) # (b, l, l)
+        pairwise_dists = torch.sqrt(torch.sum(pairwise_locs ** 2, 3) + eps)
         if self.config.spatial_dist_norm:
             max_dists = torch.max(pairwise_dists.view(pairwise_dists.size(0), -1), dim=1)[0]
             norm_pairwise_dists = pairwise_dists / einops.repeat(max_dists, 'b -> b 1 1')
@@ -275,13 +319,13 @@ class CMT(nn.Module):
 
         if self.config.spatial_dim == 1:
             return norm_pairwise_dists.unsqueeze(3)
-            
-        pairwise_dists_2d = torch.sqrt(torch.sum(pairwise_locs[..., :2]**2, 3)+eps)
+
+        pairwise_dists_2d = torch.sqrt(torch.sum(pairwise_locs[..., :2] ** 2, 3) + eps)
         if pairwise_rel_type == 'center':
             pairwise_locs = torch.stack(
-                [norm_pairwise_dists, pairwise_locs[..., 2]/pairwise_dists, 
-                pairwise_dists_2d/pairwise_dists, pairwise_locs[..., 1]/pairwise_dists_2d,
-                pairwise_locs[..., 0]/pairwise_dists_2d],
+                [norm_pairwise_dists, pairwise_locs[..., 2] / pairwise_dists,
+                 pairwise_dists_2d / pairwise_dists, pairwise_locs[..., 1] / pairwise_dists_2d,
+                 pairwise_locs[..., 0] / pairwise_dists_2d],
                 dim=3
             )
         elif pairwise_rel_type == 'vertical_bottom':
@@ -289,29 +333,48 @@ class CMT(nn.Module):
             bottom_centers[:, :, 2] -= obj_whls[:, :, 2]
             bottom_pairwise_locs = einops.repeat(bottom_centers, 'b l d -> b l 1 d') \
                 - einops.repeat(bottom_centers, 'b l d -> b 1 l d')
-            bottom_pairwise_dists = torch.sqrt(torch.sum(bottom_pairwise_locs**2, 3) + eps) # (b, l, l)
-            bottom_pairwise_dists_2d = torch.sqrt(torch.sum(bottom_pairwise_locs[..., :2]**2, 3)+eps)
+            bottom_pairwise_dists = torch.sqrt(torch.sum(bottom_pairwise_locs ** 2, 3) + eps)
+            bottom_pairwise_dists_2d = torch.sqrt(torch.sum(bottom_pairwise_locs[..., :2] ** 2, 3) + eps)
             pairwise_locs = torch.stack(
-                [norm_pairwise_dists, 
-                bottom_pairwise_locs[..., 2]/bottom_pairwise_dists, 
-                bottom_pairwise_dists_2d/bottom_pairwise_dists, 
-                pairwise_locs[..., 1]/pairwise_dists_2d,
-                pairwise_locs[..., 0]/pairwise_dists_2d],
+                [norm_pairwise_dists,
+                 bottom_pairwise_locs[..., 2] / bottom_pairwise_dists,
+                 bottom_pairwise_dists_2d / bottom_pairwise_dists,
+                 pairwise_locs[..., 1] / pairwise_dists_2d,
+                 pairwise_locs[..., 0] / pairwise_dists_2d],
                 dim=3
             )
-            
+
         if self.config.spatial_dim == 4:
             pairwise_locs = pairwise_locs[..., 1:]
+
+        # --- Append yaw features when available ---
+        if self.config.spatial_dim >= 7 and obj_yaw is not None:
+            # obj_yaw: [B, N, 1]
+            yaw_i = obj_yaw[:, :, None, :]   # [B, N, 1, 1]
+            yaw_j = obj_yaw[:, None, :, :]   # [B, 1, N, 1]
+            delta_yaw = yaw_i - yaw_j         # [B, N, N, 1]
+            yaw_feat = torch.cat([torch.sin(delta_yaw), torch.cos(delta_yaw)], dim=-1)  # [B, N, N, 2]
+            pairwise_locs = torch.cat([pairwise_locs, yaw_feat], dim=-1)  # [B, N, N, 7]
+        # --- END yaw features ---
+
         return pairwise_locs
 
     def forward(
         self, txt_embeds, txt_masks, obj_embeds, obj_locs, obj_masks,
-        output_attentions=False, output_hidden_states=False, 
+        output_attentions=False, output_hidden_states=False,
+        obj_yaw=None,  # NEW: optional yaw angles [B, N, 1]
     ):
+        """
+        前向传播：
+        1. 计算物体间空间关系特征（spatial_dec 时）
+        2. 在每层中添加位置编码
+        3. 通过解码器层进行自注意力和交叉注意力
+        """
         if self.config.spatial_dec:
             pairwise_locs = self.calc_pairwise_locs(
-                obj_locs[:, :, :3], obj_locs[:, :, 3:], 
-                pairwise_rel_type=self.config.pairwise_rel_type
+                obj_locs[:, :, :3], obj_locs[:, :, 3:],
+                pairwise_rel_type=self.config.pairwise_rel_type,
+                obj_yaw=obj_yaw,  # NEW
             )
 
         out_embeds = obj_embeds

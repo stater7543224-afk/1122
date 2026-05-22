@@ -16,46 +16,64 @@ except:
     from common import pad_tensors, gen_seq_masks
     from gtlabel_dataset import GTLabelDataset, ROTATE_ANGLES
 
+
 class GTPcdDataset(GTLabelDataset):
+    """
+    基于点云（PCD）的 3D 参照表达数据集。
+    继承 GTLabelDataset，但使用点云数据作为物体特征而非语义标签。
+    从预处理的 .pth 文件中读取点云和颜色信息。
+    """
+
     def __init__(
         self, scan_id_file, anno_file, scan_dir, category_file,
-        cat2vec_file=None, keep_background=False, 
+        cat2vec_file=None, keep_background=False,
         num_points=1024, max_txt_len=50, max_obj_len=80,
         random_rotate=False, in_memory=False
     ):
         super().__init__(
             scan_id_file, anno_file, scan_dir, category_file,
             cat2vec_file=cat2vec_file, keep_background=keep_background,
-            random_rotate=random_rotate, 
+            random_rotate=random_rotate,
             max_txt_len=max_txt_len, max_obj_len=max_obj_len,
         )
         self.num_points = num_points
         self.in_memory = in_memory
 
+        # 如果启用内存模式，预加载所有场景的点云
         if self.in_memory:
             for scan_id in self.scan_ids:
                 self.get_scan_pcd_data(scan_id)
 
     def get_scan_pcd_data(self, scan_id):
+        """加载场景的点云数据，包括坐标和颜色"""
         if self.in_memory and 'pcds' in self.scans[scan_id]:
             return self.scans[scan_id]['pcds']
-        
+
         pcd_data = torch.load(
-            os.path.join(self.scan_dir, 'pcd_with_global_alignment', '%s.pth'%scan_id)
+            os.path.join(self.scan_dir, 'pcd_with_global_alignment', '%s.pth' % scan_id)
         )
         points, colors = pcd_data[0], pcd_data[1]
-        colors = colors / 127.5 - 1
+        colors = colors / 127.5 - 1  # 归一化颜色到 [-1, 1]
         pcds = np.concatenate([points, colors], 1)
         instance_labels = pcd_data[-1]
+
+        # 按实例标签分割点云
         obj_pcds = []
         for i in range(instance_labels.max() + 1):
-            mask = instance_labels == i     # time consuming
+            mask = instance_labels == i
             obj_pcds.append(pcds[mask])
         if self.in_memory:
             self.scans[scan_id]['pcds'] = obj_pcds
         return obj_pcds
 
     def _get_obj_inputs(self, obj_pcds, obj_colors, obj_labels, obj_ids, tgt_obj_idx, theta=None):
+        """
+        处理点云输入：
+        1. 限制物体数量
+        2. 对每个物体采样固定数量的点
+        3. 归一化点云坐标（居中 + 缩放）
+        4. 计算物体位置/尺寸
+        """
         tgt_obj_type = obj_labels[tgt_obj_idx]
         if (self.max_obj_len is not None) and (len(obj_labels) > self.max_obj_len):
             selected_obj_idxs = [tgt_obj_idx]
@@ -84,31 +102,43 @@ class GTPcdDataset(GTLabelDataset):
         else:
             rot_matrix = None
 
-        obj_fts, obj_locs = [], []
+        obj_fts, obj_locs, obj_yaw = [], [], []
         for obj_pcd in obj_pcds:
             if rot_matrix is not None:
                 obj_pcd[:, :3] = np.matmul(obj_pcd[:, :3], rot_matrix.transpose())
             obj_center = obj_pcd[:, :3].mean(0)
             obj_size = obj_pcd[:, :3].max(0) - obj_pcd[:, :3].min(0)
             obj_locs.append(np.concatenate([obj_center, obj_size], 0))
-            # sample points
-            pcd_idxs = np.random.choice(len(obj_pcd), size=self.num_points, replace=(len(obj_pcd) < self.num_points))
+
+            # PCA yaw estimation
+            pcd_centered = obj_pcd[:, :3] - obj_center
+            cov = pcd_centered.T @ pcd_centered
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            principal_axis = eigvecs[:, -1]
+            yaw = np.arctan2(principal_axis[1], principal_axis[0])
+            obj_yaw.append(yaw)
+            # 采样固定数量点
+            pcd_idxs = np.random.choice(
+                len(obj_pcd), size=self.num_points,
+                replace=(len(obj_pcd) < self.num_points)
+            )
             obj_pcd = obj_pcd[pcd_idxs]
-            # normalize
+            # 点云归一化：居中并缩放到单位球
             obj_pcd[:, :3] = obj_pcd[:, :3] - obj_pcd[:, :3].mean(0)
-            max_dist = np.max(np.sqrt(np.sum(obj_pcd[:, :3]**2, 1)))
-            if max_dist < 1e-6: # take care of tiny point-clouds, i.e., padding
+            max_dist = np.max(np.sqrt(np.sum(obj_pcd[:, :3] ** 2, 1)))
+            if max_dist < 1e-6:
                 max_dist = 1
             obj_pcd[:, :3] = obj_pcd[:, :3] / max_dist
             obj_fts.append(obj_pcd)
 
         obj_fts = np.stack(obj_fts, 0)
         obj_locs = np.array(obj_locs)
+        obj_yaw = np.array(obj_yaw)[:, None]  # [N, 1]
         obj_colors = np.array(obj_colors)
-            
-        return obj_fts, obj_locs, obj_colors, obj_labels, obj_ids, tgt_obj_idx
+        return obj_fts, obj_locs, obj_colors, obj_labels, obj_ids, tgt_obj_idx, obj_yaw
 
     def __getitem__(self, idx):
+        """返回一个训练样本，包含文本和点云数据"""
         item = self.data[idx]
         scan_id = item['scan_id']
         tgt_obj_idx = item['target_id']
@@ -117,13 +147,16 @@ class GTPcdDataset(GTLabelDataset):
         txt_tokens = torch.LongTensor(item['enc_tokens'][:self.max_txt_len])
         txt_lens = len(txt_tokens)
 
+        # 加载点云和标签
         obj_pcds = self.get_scan_pcd_data(scan_id)
         obj_labels = self.scans[scan_id]['inst_labels']
         obj_gmm_colors = self.scans[scan_id]['inst_colors']
         obj_ids = [str(x) for x in range(len(obj_labels))]
-        
+
+        # 过滤背景
         if not self.keep_background:
-            selected_obj_idxs = [i for i, obj_label in enumerate(obj_labels) if obj_label not in ['wall', 'floor', 'ceiling']]
+            selected_obj_idxs = [i for i, obj_label in enumerate(obj_labels)
+                                 if obj_label not in ['wall', 'floor', 'ceiling']]
             tgt_obj_idx = selected_obj_idxs.index(tgt_obj_idx)
             obj_labels = [obj_labels[i] for i in selected_obj_idxs]
             obj_pcds = [obj_pcds[i] for i in selected_obj_idxs]
@@ -136,12 +169,12 @@ class GTPcdDataset(GTLabelDataset):
         else:
             theta = 0
 
-        aug_obj_fts, aug_obj_locs, aug_obj_gmm_colors, aug_obj_labels,  \
-            aug_obj_ids, aug_tgt_obj_idx = self._get_obj_inputs(
+        aug_obj_fts, aug_obj_locs, aug_obj_gmm_colors, aug_obj_labels, \
+            aug_obj_ids, aug_tgt_obj_idx, aug_obj_yaw = self._get_obj_inputs(
                 obj_pcds, obj_gmm_colors, obj_labels, obj_ids, tgt_obj_idx,
                 theta=theta
             )
-            
+
         aug_obj_fts = torch.from_numpy(aug_obj_fts)
         aug_obj_locs = torch.from_numpy(aug_obj_locs)
         aug_obj_gmm_colors = torch.from_numpy(aug_obj_gmm_colors)
@@ -154,16 +187,19 @@ class GTPcdDataset(GTLabelDataset):
             'txt_lens': txt_lens,
             'obj_fts': aug_obj_fts,
             'obj_locs': aug_obj_locs,
+            'obj_yaw': torch.from_numpy(aug_obj_yaw).float(),
             'obj_colors': aug_obj_gmm_colors,
             'obj_lens': len(aug_obj_fts),
-            'obj_classes': aug_obj_classes, 
+            'obj_classes': aug_obj_classes,
             'tgt_obj_idxs': aug_tgt_obj_idx,
             'tgt_obj_classes': self.cat2int[tgt_obj_type],
             'obj_ids': aug_obj_ids,
         }
         return outs
 
+
 def gtpcd_collate_fn(data):
+    """将 GTPcdDataset 的样本列表整理成 batch"""
     outs = {}
     for key in data[0].keys():
         outs[key] = [x[key] for x in data]
@@ -174,6 +210,7 @@ def gtpcd_collate_fn(data):
 
     outs['obj_fts'] = pad_tensors(outs['obj_fts'], lens=outs['obj_lens'], pad_ori_data=True)
     outs['obj_locs'] = pad_tensors(outs['obj_locs'], lens=outs['obj_lens'], pad=0)
+    outs['obj_yaw'] = pad_tensors(outs['obj_yaw'], lens=outs['obj_lens'], pad=0)
     outs['obj_colors'] = pad_tensors(outs['obj_colors'], lens=outs['obj_lens'], pad=0)
     outs['obj_lens'] = torch.LongTensor(outs['obj_lens'])
     outs['obj_masks'] = gen_seq_masks(outs['obj_lens'])

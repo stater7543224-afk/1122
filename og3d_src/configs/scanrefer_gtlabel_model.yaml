@@ -42,7 +42,7 @@ model:
     type: cmt
     spatial_dec: true
     spatial_multihead: true
-    spatial_dim: 5
+    spatial_dim: 7  # 5 (no yaw), 7 (with yaw)
     spatial_dist_norm: true
     spatial_attn_fusion: cond # mul, bias, ctx, add, cond
     num_layers: 4
